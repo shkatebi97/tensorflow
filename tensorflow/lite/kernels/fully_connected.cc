@@ -52,6 +52,7 @@ limitations under the License.
 #endif
 
 #include "tensorflow/lite/kernels/FullPack/low_precision_fully_connected.h"
+#include "tensorflow/lite/kernels/low_precision_layer_index.h"
 #include "tensorflow/lite/kernels/FullPack/common/types.h"
 
 namespace tflite {
@@ -176,6 +177,10 @@ struct OpData {
   LowPrecision::Method operation_method = LowPrecision::Method::kNoOptimization;
   long int low_precision_id = 0;
   bool low_precision_id_assigned = false;
+  // AF32WI8 needs typed matrices (float32 activations); see EvalHybridDenseAF32WI8.
+  LowPrecision::Matrix_t<int8_t>* filter_matrix_af32 = nullptr;
+  // Transposed [K][N] copy of the filter; the AF32WI8 matrix points into it.
+  std::vector<int8_t> filter_kn_af32;
   int kernel_temps;
   int input_temps;
   int output_temps;
@@ -279,6 +284,7 @@ void Free(TfLiteContext* context, void* buffer) {
     // std::cout << "\t" << "Output UnPacking: " << data->timing_details->packing * 1000000 << std::endl;
     // std::cout << "\t" << "Output DePadding: " << data->timing_details->padding * 1000000 << std::endl;
     delete data->filter_matrix;
+    delete data->filter_matrix_af32;
     // delete data->timing_details;
     LowPrecision::timingManager.addTimingDetail(data->timing_details);
   }
@@ -864,7 +870,7 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
   LowPrecision::Shape __output_shape = LowPrecision::get_shape(__output_sizes, __output_dims);
 
   if (!data->low_precision_id_assigned) {
-    data->low_precision_id = LowPrecision::FullyConnected::id++;
+    data->low_precision_id = NextLowPrecisionLayerId();
     data->low_precision_id_assigned = true;
   }
   const std::string __layer_name =
@@ -872,8 +878,16 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
   const bool __layer_selected = LowPrecision::FullyConnected::IsLayerSelected(
       static_cast<int>(data->low_precision_id), __layer_name);
 
-  bool should_apply_low_precision =
+  // AF32WI8 consumes float32 activations, so it only fits the hybrid path with
+  // an int8 filter.
+  const bool __lp_eligible =
       __layer_selected &&
+      (__method != LowPrecision::Method::kAF32WI8 ||
+       (is_hybrid && filter->type == kTfLiteInt8));
+
+  // AF32WI8 needs K % 16 == 0; IsAppliable enforces it (AF32WI8ShapeOk).
+  bool should_apply_low_precision =
+      __lp_eligible &&
       LowPrecision::FullyConnected::IsAppliable(
           __method, __shape, __filter_shape,
           LowPrecision::FullyConnected::GetDataType(input->type),
@@ -885,6 +899,8 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       "1") {
     std::cerr << "[LowPrecisionFC] FC id=" << data->low_precision_id
               << " name=\"" << __layer_name << "\""
+              << " filter=" << LowPrecision::get_shape_string(__filter_shape)
+              << " input=" << LowPrecision::get_shape_string(__shape)
               << " selected=" << (__layer_selected ? 1 : 0)
               << " appliable=" << (should_apply_low_precision ? 1 : 0)
               << " method=" << LowPrecision::get_method_string(__method)
@@ -1123,18 +1139,43 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
     // Creating Filter Matrix
     TfLiteTensor* filter_tensor = GetTemporary(context, node, /*index=*/data->filter_temps_idx);
     int8_t* kernel_scratchpad_tensor = nullptr;
-    if (num_kernel_scratchpads)
+    if (num_kernel_scratchpads >= 2)
       kernel_scratchpad_tensor = LowPrecision::allocate<int8_t>(kernel_scratchpads_shape_list[num_kernel_scratchpads - 2].flatsize);
-    data->filter_matrix = new LowPrecision::Matrix();
-    data->filter_matrix->setDataAndPaddingAndScratchpadAndShape(
-      GetTensorData<int8_t>(filter), 
-      GetTensorData<int8_t>(filter_tensor), 
-      kernel_scratchpad_tensor, 
-      __filter_shape);
-    if (num_kernel_scratchpads > 1)
-        data->filter_matrix->setPaddingScratchpadSetting();
-    data->filter_matrix->setNeedScratchpad();
-    data->filter_matrix->setMemLayout(LowPrecision::MemLayout::kRowMajor);
+    const bool __af32 = __method == LowPrecision::Method::kAF32WI8;
+    // The AF32WI8 kernel reads the filter as [K][N] row-major (shape {K, N});
+    // TFLite stores it as [N][K], so hand it a transposed copy (only needed
+    // until PrepareMatrixAsFilterForMethod has packed it into filter_tensor).
+    if (__af32) {
+      const int K = __filter_shape.size[0];
+      const int N = __filter_shape.size[1];
+      const int8_t* src = GetTensorData<int8_t>(filter);
+      data->filter_kn_af32.resize(static_cast<size_t>(K) * N);
+      for (int n = 0; n < N; ++n)
+        for (int k = 0; k < K; ++k)
+          data->filter_kn_af32[static_cast<size_t>(k) * N + n] = src[static_cast<size_t>(n) * K + k];
+      delete data->filter_matrix_af32;
+      data->filter_matrix_af32 = new LowPrecision::Matrix_t<int8_t>();
+      data->filter_matrix_af32->setDataAndPaddingAndScratchpadAndShape(
+        data->filter_kn_af32.data(),
+        GetTensorData<int8_t>(filter_tensor),
+        kernel_scratchpad_tensor,
+        __filter_shape);
+      if (num_kernel_scratchpads > 1)
+          data->filter_matrix_af32->setPaddingScratchpadSetting();
+      data->filter_matrix_af32->setNeedScratchpad();
+      data->filter_matrix_af32->setMemLayout(LowPrecision::MemLayout::kRowMajor);
+    } else {
+      data->filter_matrix = new LowPrecision::Matrix();
+      data->filter_matrix->setDataAndPaddingAndScratchpadAndShape(
+        GetTensorData<int8_t>(filter),
+        GetTensorData<int8_t>(filter_tensor),
+        kernel_scratchpad_tensor,
+        __filter_shape);
+      if (num_kernel_scratchpads > 1)
+          data->filter_matrix->setPaddingScratchpadSetting();
+      data->filter_matrix->setNeedScratchpad();
+      data->filter_matrix->setMemLayout(LowPrecision::MemLayout::kRowMajor);
+    }
 
     // Preparing Filter Matrix
     // LowPrecision::TimingDetailes* filter_preparation_timings = new LowPrecision::TimingDetailes();
@@ -1142,10 +1183,13 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
     LowPrecision::Status filter_preparation_status;
     std::cerr << "\tPreparing Filter With Shape: " << LowPrecision::get_shape_string(__filter_shape);
     std::cerr.flush();
-    filter_preparation_status = LowPrecision::PrepareMatrixAsFilterForMethod(*data->filter_matrix, __method, data->timing_details);
+    if (__af32)
+      filter_preparation_status = LowPrecision::PrepareMatrixAsFilterForMethod(*data->filter_matrix_af32, __method, data->timing_details);
+    else
+      filter_preparation_status = LowPrecision::PrepareMatrixAsFilterForMethod(*data->filter_matrix, __method, data->timing_details);
     std::cerr << " DONE" << std::endl;
     TF_LITE_ASSERT_EQ(LowPrecision::mask_out_source(LowPrecision::report_on_failure(filter_preparation_status, data->low_precision_id, "FC")), LowPrecision::Status::Success);
-    if (num_kernel_scratchpads)
+    if (num_kernel_scratchpads >= 2)
       LowPrecision::deallocate(kernel_scratchpad_tensor, true);
 
     // Allocating Required Input Scratchpads
@@ -1153,7 +1197,7 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       int tensor_idx = data->input_temps_idx + i;
       node->temporaries->data[tensor_idx] = data->scratch_tensor_index + tensor_idx;
       TfLiteTensor* tensor = GetTemporary(context, node, /*index=*/tensor_idx);
-      tensor->type = kTfLiteInt8;
+      tensor->type = __af32 ? kTfLiteFloat32 : kTfLiteInt8;
       tensor->allocation_type = kTfLiteArenaRw;
       LowPrecision::Shape tensor_shape = input_scratchpads_shape_list[num_input_scratchpads - 1 - i];
       if (!TfLiteIntArrayEqualsArray(tensor->dims, 2, tensor_shape.size)) {
@@ -1172,7 +1216,7 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
       int tensor_idx = data->output_temps_idx + i;
       node->temporaries->data[tensor_idx] = data->scratch_tensor_index + tensor_idx;
       TfLiteTensor* tensor = GetTemporary(context, node, /*index=*/tensor_idx);
-      tensor->type = kTfLiteInt32;
+      tensor->type = __af32 ? kTfLiteFloat32 : kTfLiteInt32;
       tensor->allocation_type = kTfLiteArenaRw;
       LowPrecision::Shape tensor_shape = output_scratchpads_shape_list[num_output_scratchpads - 1 - i];
       if (!TfLiteIntArrayEqualsArray(tensor->dims, 2, tensor_shape.size)) {
@@ -1314,6 +1358,109 @@ TfLiteStatus EvalPie(TfLiteContext* context, TfLiteNode* node,
   return kTfLiteOk;
 }
 
+// Hybrid FullyConnected through the AF32WI8 kernel: float32 activations x int8
+// weights -> float32. The activations are NOT quantized to int8; the kernel
+// returns sum(a * w_int8) and the filter scale, bias and activation are applied
+// here afterwards.
+TfLiteStatus EvalHybridDenseAF32WI8(
+    TfLiteContext* context, TfLiteNode* node,
+    TfLiteFullyConnectedParams* params, OpData* data, const TfLiteTensor* input,
+    const TfLiteTensor* filter, const TfLiteTensor* bias,
+    TfLiteTensor* output) {
+  TF_LITE_ENSURE(context, data->filter_matrix_af32 != nullptr);
+  int total_input_size = 1;
+  for (int i = 0; i < input->dims->size; i++) {
+    total_input_size *= input->dims->data[i];
+  }
+  const int input_size = filter->dims->data[1];
+  const int batch_size = total_input_size / input_size;
+  const int num_units = filter->dims->data[0];
+  const LowPrecision::Method method = data->operation_method;
+
+  // AF32WI8 has no GEMV path, so the matrices are always 2-D.
+  int input_sizes[2] = {batch_size, input_size};
+  int output_sizes[2] = {batch_size, num_units};
+  LowPrecision::Shape input_shape = LowPrecision::get_shape(input_sizes, 2);
+  LowPrecision::Shape output_shape = LowPrecision::get_shape(output_sizes, 2);
+  float* output_data = GetTensorData<float>(output);
+
+  // Input matrix
+  std::vector<TfLiteTensor*> input_scratchpads(data->input_temps, nullptr);
+  for (size_t i = 0; i < data->input_temps; i++)
+    input_scratchpads[i] =
+        GetTemporary(context, node, /*index=*/data->input_temps_idx + i);
+  LowPrecision::Matrix_t<float> input_matrix;
+  input_matrix.setData(const_cast<float*>(GetTensorData<float>(input)));
+  input_matrix.setShape(input_shape);
+  if (data->input_temps >= 1) {
+    input_matrix.setScratchpad(GetTensorData<float>(input_scratchpads[0]));
+    input_matrix.setNeedScratchpad();
+  }
+  if (data->input_temps >= 2) {
+    input_matrix.setPaddingScratchpad(
+        GetTensorData<float>(input_scratchpads[1]));
+    input_matrix.setPaddingScratchpadSetting();
+  }
+  input_matrix.setMemLayout(LowPrecision::MemLayout::kRowMajor);
+  LowPrecision::Status input_status = LowPrecision::PrepareMatrixAsInputForMethod(
+      input_matrix, method, data->timing_details);
+  TF_LITE_ASSERT_EQ(LowPrecision::mask_out_source(LowPrecision::report_on_failure(input_status, data->low_precision_id, "FC")), LowPrecision::Status::Success);
+
+  // Output matrix (GEMM writes straight into the output tensor)
+  std::vector<TfLiteTensor*> output_scratchpads(data->output_temps, nullptr);
+  for (size_t i = 0; i < data->output_temps; i++)
+    output_scratchpads[i] =
+        GetTemporary(context, node, /*index=*/data->output_temps_idx + i);
+  LowPrecision::Matrix_t<float> output_matrix;
+  output_matrix.setData(output_data);
+  output_matrix.setShape(output_shape);
+  if (data->output_temps >= 1) {
+    if (LowPrecision::FullyConnected::OutputPreProcess(method) &
+        LowPrecision::PreprocessType::Packing) {
+      output_matrix.setScratchpad(GetTensorData<float>(output_scratchpads[0]));
+      output_matrix.setNeedScratchpad();
+    } else {
+      output_matrix.setPaddingScratchpad(
+          GetTensorData<float>(output_scratchpads[0]));
+      output_matrix.setPaddingScratchpadSetting();
+    }
+  }
+  if (data->output_temps >= 2) {
+    output_matrix.setPaddingScratchpad(
+        GetTensorData<float>(output_scratchpads[1]));
+    output_matrix.setPaddingScratchpadSetting();
+  }
+  output_matrix.setMemLayout(LowPrecision::MemLayout::kRowMajor);
+  LowPrecision::Status output_status = LowPrecision::PrepareMatrixAsOutputForMethod(
+      output_matrix, method, data->timing_details);
+  TF_LITE_ASSERT_EQ(LowPrecision::mask_out_source(LowPrecision::report_on_failure(output_status, data->low_precision_id, "FC")), LowPrecision::Status::Success);
+
+  LowPrecision::Status gemm_status = LowPrecision::GEMM(
+      input_matrix, *data->filter_matrix_af32, output_matrix, method,
+      data->timing_details);
+  TF_LITE_ASSERT_EQ(LowPrecision::mask_out_source(LowPrecision::report_on_failure(gemm_status, data->low_precision_id, "FC")), LowPrecision::Status::Success);
+
+  // Filter scale (per-channel or per-tensor), bias and activation function.
+  const float* per_channel_scale = nullptr;
+  if (VerifyPerChannelQuantization(context, filter) == kTfLiteOk) {
+    per_channel_scale = reinterpret_cast<TfLiteAffineQuantization*>(
+                            filter->quantization.params)
+                            ->scale->data;
+  }
+  const float tensor_scale = filter->params.scale;
+  const float* bias_data = bias ? GetTensorData<float>(bias) : nullptr;
+  for (int b = 0; b < batch_size; ++b) {
+    float* row = output_data + static_cast<size_t>(b) * num_units;
+    for (int u = 0; u < num_units; ++u) {
+      row[u] = row[u] * (per_channel_scale ? per_channel_scale[u] : tensor_scale) +
+               (bias_data ? bias_data[u] : 0.0f);
+    }
+  }
+  tensor_utils::ApplyActivationToVector(output_data, batch_size * num_units,
+                                        params->activation, output_data);
+  return kTfLiteOk;
+}
+
 TfLiteStatus EvalHybridDense(
     TfLiteContext* context, TfLiteNode* node,
     TfLiteFullyConnectedParams* params, OpData* data, const TfLiteTensor* input,
@@ -1346,6 +1493,12 @@ TfLiteStatus EvalHybridDense(
         GetTensorData<float>(output), batch_size * num_units,
         params->activation, GetTensorData<float>(output));
     return kTfLiteOk;
+  }
+
+  if (data->low_precision_applicable &&
+      data->operation_method == LowPrecision::Method::kAF32WI8) {
+    return EvalHybridDenseAF32WI8(context, node, params, data, input, filter,
+                                  bias, output);
   }
 
   // Quantize input from float to uint8 + quantization params (scaling factor).

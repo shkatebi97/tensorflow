@@ -809,6 +809,7 @@ cc_library(
     srcs = BUILTIN_KERNEL_SRCS,
     hdrs = [
         "dequantize.h",
+        "low_precision_layer_index.h",
     ],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts() + tf_opts_nortti_if_android() + EXTRA_EIGEN_COPTS + select({
