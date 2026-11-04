@@ -714,6 +714,45 @@ else()
   list(FILTER _ALL_TFLITE_SRCS EXCLUDE REGEX ".*mmap_allocation\\.cc$")
 endif()
 
+# Opt-in: compile the FullPack low-precision kernels (AF32WI8 and friends)
+# into tensorflow-lite. The source list mirrors kernels/FullPack/Makefile and
+# notebooks/run_armv8_tests.sh. ARMv8 cross builds only.
+option(TFLITE_ENABLE_FULLPACK "Build FullPack low-precision kernels" OFF)
+if(TFLITE_ENABLE_FULLPACK)
+  set(FULLPACK_DIR "${TFLITE_SOURCE_DIR}/kernels/FullPack")
+  set(FULLPACK_SRCS
+    ${FULLPACK_DIR}/low_precision_fully_connected.cc
+    ${FULLPACK_DIR}/ops-implementations/mul/LowPrecisionPacking.cc
+    ${FULLPACK_DIR}/kernels-impl/Float32.cc
+    ${FULLPACK_DIR}/kernels-impl/Int8-Int4.cc
+    ${FULLPACK_DIR}/kernels-impl/Int4-Int8.cc
+    ${FULLPACK_DIR}/kernels-impl/Int4-Int4.cc
+    ${FULLPACK_DIR}/kernels-impl/Int8-Ternary.cc
+    ${FULLPACK_DIR}/kernels-impl/Ternary-Int8.cc
+    ${FULLPACK_DIR}/kernels-impl/Ternary-Ternary.cc
+    ${FULLPACK_DIR}/kernels-impl/Int8-Binary.cc
+    ${FULLPACK_DIR}/kernels-impl/Binary-Int8.cc
+    ${FULLPACK_DIR}/kernels-impl/Binary-Binary.cc
+    ${FULLPACK_DIR}/kernels-impl/Binary-Binary-XOR.cc
+    ${FULLPACK_DIR}/kernels-impl/Int8-Quaternary.cc
+    ${FULLPACK_DIR}/kernels-impl/Int3-Int3.cc
+    ${FULLPACK_DIR}/kernels-impl/ULPPACK.cc
+    ${FULLPACK_DIR}/kernels-impl/ULPPACK/4x8-neon-multipack.cpp
+    ${FULLPACK_DIR}/kernels-impl/ULPPACK/4x8-neon-multipack-type2.cpp
+    ${FULLPACK_DIR}/kernels-impl/SelfDependent.cc
+    ${FULLPACK_DIR}/kernels-impl/SelfDependent-kernels/W4A4.cc
+    ${FULLPACK_DIR}/kernels-impl/SelfDependent-kernels/W4A8.cc
+    ${FULLPACK_DIR}/kernels-impl/SelfDependent-kernels/W8A4.cc
+    ${FULLPACK_DIR}/kernels-impl/SelfDependent-kernels/W2A2.cc
+    ${FULLPACK_DIR}/kernels-impl/BarrelShiftMultiplier.cc
+    ${FULLPACK_DIR}/kernels-impl/BarrelShiftMultiplier-kernels/W8A8.cc
+    ${FULLPACK_DIR}/kernels-impl/BarrelShiftMultiplier-kernels/W4A4.cc
+  )
+  list(APPEND _ALL_TFLITE_SRCS ${FULLPACK_SRCS})
+  list(APPEND TFLITE_TARGET_PUBLIC_OPTIONS "-DIS_ARM" "-DIS_ARM64")
+  list(APPEND TFLITE_TARGET_PRIVATE_OPTIONS "-DTFLITE_BUILD" "-flax-vector-conversions" "-march=armv8.2-a+fp16")
+endif()
+
 add_library(tensorflow-lite
   ${_ALL_TFLITE_SRCS}
 )
@@ -838,7 +877,9 @@ target_compile_options(_pywrap_tensorflow_interpreter_wrapper
   PRIVATE ${TFLITE_TARGET_PRIVATE_OPTIONS}
 )
 
+if(TFLITE_ENABLE_XNNPACK)
 target_compile_options(xnnpack-delegate
   PUBLIC ${TFLITE_TARGET_PUBLIC_OPTIONS}
   PRIVATE ${TFLITE_TARGET_PRIVATE_OPTIONS}
 )
+endif()
