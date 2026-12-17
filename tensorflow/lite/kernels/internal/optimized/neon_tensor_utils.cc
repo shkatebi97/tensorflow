@@ -443,7 +443,7 @@ static void DotprodMatrixBatchFourVectorMultiplyAccumulate(
           "st2 {v9.s, v10.s}[1], [%[result_ptr]], %[wide_rows]\n"
           "st2 {v9.s, v10.s}[2], [%[result_ptr]], %[wide_rows]\n"
           "st2 {v9.s, v10.s}[3], [%[result_ptr]], %[wide_rows]\n"
-          : [mat_ptr0] "+r"(mat_ptr0), [mat_ptr1] "+r"(mat_ptr1),
+          : [mat_ptr0] "+&r"(mat_ptr0), [mat_ptr1] "+&r"(mat_ptr1),
             [vec_ptr] "+r"(vec_ptr), [result_ptr] "+r"(result_ptr),
             [mat_ptr2] "+r"(mat_ptr2), [mat_ptr3] "+r"(mat_ptr3)
           : [mat_ptr0_end] "r"(mat_ptr0_end),
@@ -568,7 +568,7 @@ static void DotprodMatrixBatchFourVectorMultiplyAccumulate(
           "st2 {v9.s, v10.s}[1], [%[result_ptr]], %[wide_rows]\n"
           "st2 {v9.s, v10.s}[2], [%[result_ptr]], %[wide_rows]\n"
           "st2 {v9.s, v10.s}[3], [%[result_ptr]], %[wide_rows]\n"
-          : [mat_ptr0] "+r"(mat_ptr0), [mat_ptr1] "+r"(mat_ptr1),
+          : [mat_ptr0] "+&r"(mat_ptr0), [mat_ptr1] "+&r"(mat_ptr1),
             [vec_ptr] "+r"(vec_ptr), [result_ptr] "+r"(result_ptr),
             [row_sums_ptr] "+r"(row_sums_ptr),
             [channel_scales_ptr] "+r"(channel_scales_ptr)
