@@ -150,6 +150,10 @@ enum KernelType {
   kLegacyPie,  // Legacy path used by the PIE team and related clients.
 };
 
+// Scratch tensors reserved per FC node: 5 for the hybrid path (+1 ledger when
+// sparse) plus the FullPack filter/input/output scratchpads.
+constexpr int kMaxTemporaries = 16;
+
 struct OpData {
   // The scaling factor from input to output (aka the 'real multiplier') can
   // be represented as a fixed point multiplier plus a left shift.
@@ -269,8 +273,7 @@ void* Init(TfLiteContext* context, const char* buffer, size_t length) {
   // Instead, we allocate a new object to carry information from Prepare() to
   // Eval().
   auto* op_data = new OpData();
-  context->AddTensors(context, /*tensors_to_add=*/11,
-                      &op_data->scratch_tensor_index);
+  // Scratch tensors are added in Prepare (see kMaxTemporaries).
   op_data->scratch_tensor_index = -1;
   return op_data;
 }
@@ -933,6 +936,9 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
     num_tmps += num_input_scratchpads ; //(num_input_scratchpads  > 0)?(1):(0);
     num_tmps += num_output_scratchpads; //(num_output_scratchpads > 0)?(1):(0);
   }
+  // Temporary i is scratch_tensor_index + i, so it must stay inside the block
+  // Prepare reserved; past it the index would alias another tensor.
+  TF_LITE_ENSURE(context, num_tmps + (is_sparse ? 1 : 0) <= kMaxTemporaries);
 
   if (is_hybrid) {
     qk_id = 5;
@@ -1289,7 +1295,7 @@ template <KernelType kernel_type>
 TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   OpData* data = reinterpret_cast<OpData*>(node->user_data);
   if (data->scratch_tensor_index == -1) {
-    context->AddTensors(context, /*tensors_to_add=*/6,
+    context->AddTensors(context, /*tensors_to_add=*/kMaxTemporaries,
                         &data->scratch_tensor_index);
   }
   // Check for supported activation types.
