@@ -106,6 +106,11 @@ target_include_directories(benchmark_model
   PUBLIC
     ${CMAKE_BINARY_DIR}
 )
+# profiling/time.cc (compiled into this target) includes the FullPack header, which
+# is only complete with TFLITE_BUILD; tensorflow-lite keeps that define private.
+if(TFLITE_ENABLE_FULLPACK)
+  target_compile_definitions(benchmark_model PRIVATE TFLITE_BUILD)
+endif()
 target_link_libraries(benchmark_model
     ${TFLITE_BENCHMARK_LIBS}
 )
