@@ -718,6 +718,8 @@ endif()
 # into tensorflow-lite. The source list mirrors kernels/FullPack/Makefile and
 # notebooks/run_armv8_tests.sh. ARMv8 cross builds only.
 option(TFLITE_ENABLE_FULLPACK "Build FullPack low-precision kernels" OFF)
+# Target ISA for the FullPack build. Use armv8-a for Cortex-A72 (Raspberry Pi 4).
+set(TFLITE_FULLPACK_MARCH "armv8.2-a+fp16" CACHE STRING "-march for the FullPack build")
 if(TFLITE_ENABLE_FULLPACK)
   set(FULLPACK_DIR "${TFLITE_SOURCE_DIR}/kernels/FullPack")
   set(FULLPACK_SRCS
@@ -750,7 +752,7 @@ if(TFLITE_ENABLE_FULLPACK)
   )
   list(APPEND _ALL_TFLITE_SRCS ${FULLPACK_SRCS})
   list(APPEND TFLITE_TARGET_PUBLIC_OPTIONS "-DIS_ARM" "-DIS_ARM64")
-  list(APPEND TFLITE_TARGET_PRIVATE_OPTIONS "-DTFLITE_BUILD" "-flax-vector-conversions" "-march=armv8.2-a+fp16")
+  list(APPEND TFLITE_TARGET_PRIVATE_OPTIONS "-DTFLITE_BUILD" "-flax-vector-conversions" "-march=${TFLITE_FULLPACK_MARCH}")
 endif()
 
 add_library(tensorflow-lite
